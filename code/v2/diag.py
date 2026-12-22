@@ -100,8 +100,68 @@ def modele_entier():
     print(f"  poids non finis : {mauvais or 'aucun'}")
 
 
+def pertes_une_a_une():
+    """Rejoue pertes() d'entrainer.py dans les conditions de l'entraînement : lot entier, mode train,
+    autocast bfloat16. Affiche la finitude de chaque z, de chaque cible et de chaque perte."""
+    import torch.nn.functional as F
+    gros = donnees.Lots(D, "train", vocab, n_mus=24, n_mol=8, n_parf=16, n_mush=8)[0]
+    cfg = {"vocab_smiles": vocab, "n_c": 23, "couches": 4, "k_prefixe": 8, "L_musique": 8, "lm": "distilgpt2"}
+    mod = modele.construire(cfg, device=dev, device_musicgen=dev)
+    mod.train()
+    mg = mod.dec_musique.musicgen
+
+    print("  cibles du lot :")
+    for nom in ["parf_fam", "mus_va", "mol_va", "parf_va"]:
+        a = np.asarray(gros[nom], np.float32)
+        print(f"    {nom:9s} {a.shape} nan={int(np.isnan(a).sum())} min={np.nanmin(a):.3f} max={np.nanmax(a):.3f}")
+
+    with torch.autocast("cuda", dtype=torch.bfloat16, enabled=(dev != "cpu")):
+        z = {}
+        for nom, m, k in [("z_a", "audio", "mus"), ("z_tm", "texte", "mus_txt"), ("z_m", "mol", "mol"),
+                          ("z_tl", "texte", "mol_txt"), ("z_p", "texte", "parf_txt")]:
+            z[nom] = mod.encoder(m, sur(gros[k]))
+            verif(nom, z[nom])
+
+        codes = modele.codes_encodec(mg, gros["mus"]["y32"].to(dev))[:, :500]
+        print(f"    codes EnCodec {tuple(codes.shape)} min={int(codes.min())} max={int(codes.max())}")
+
+        L = {}
+        L["nce_mus"] = modele.infonce(z["z_a"], z["z_tm"], mod.log_inv_temp)
+        L["nce_mol"] = modele.infonce(z["z_m"], z["z_tl"], mod.log_inv_temp)
+        L["rec_mus"] = mod.dec_musique.perte_musicgen(z["z_a"], codes)
+        for nom, zz, k in [("txt_mus", "z_tm", "mus_txt"), ("txt_mol", "z_tl", "mol_txt"),
+                           ("txt_parf", "z_p", "parf_txt")]:
+            L[f"rec_{nom}"] = mod.dec_texte.perte_texte(z[zz], gros[k]["fiches"])
+        L["rec_mol"] = mod.dec_molecule.perte_smiles(z["z_m"], gros["mol"]["smiles"])
+        L["croise_mus"] = mod.dec_musique.perte_musicgen(z["z_tm"], codes)
+        L["croise_mol"] = mod.dec_molecule.perte_smiles(z["z_tl"], gros["mol"]["smiles"])
+        L["fam"] = F.binary_cross_entropy_with_logits(
+            mod.c(z["z_p"])[:, :21], torch.from_numpy(gros["parf_fam"]).to(dev))
+
+        zc = torch.cat([z["z_a"], z["z_tm"], z["z_m"], z["z_tl"], z["z_p"]])
+        va, w = [], []
+        for nom, liste in [("mus", 2), ("mol", 2), ("parf", 1)]:
+            a, b2 = donnees.poids_va(gros[f"{nom}_va"], gros[f"{nom}_vah"])
+            va.append(torch.from_numpy(a).to(dev).repeat(liste, 1))
+            w.append(torch.from_numpy(b2).to(dev).repeat(liste, 1))
+        va, w = torch.cat(va), torch.cat(w)
+        print(f"    va {tuple(va.shape)} finie={bool(torch.isfinite(va).all())} ; "
+              f"w somme={float(w.sum()):.1f} finie={bool(torch.isfinite(w).all())} ; zc {tuple(zc.shape)}")
+        c = mod.c(zc)
+        verif("c(zc)", c)
+        L["va"] = (w * (torch.sigmoid(c[:, 21:]) - va) ** 2).sum() / w.sum().clamp(min=1)
+        L["ae"] = ((zc - mod.z_prime(c)) ** 2).sum(-1).mean()
+
+    print("  pertes :")
+    for k, v in L.items():
+        f = float(v)
+        print(f"    {k:12s} {f:.4f}" + ("" if np.isfinite(f) else "   <-- NON FINIE"))
+
+
 section("tailles et entrées du lot", tailles)
 section("bge seul", bge_seul)
 section("réseau de graphe seul", gnn_seul)
 section("CLAP seul", clap_seul)
 section("modèle entier", modele_entier)
+
+section("pertes, lot entier en mode train sous bfloat16", pertes_une_a_une)
