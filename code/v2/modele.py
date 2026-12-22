@@ -249,6 +249,8 @@ def sauver_point(chemin, pt):
 
 def infonce(z1, z2, log_inv_temp):
     """InfoNCE symétrique : chaque élément doit retrouver sa paire parmi le lot."""
-    logits = z1 @ z2.T * log_inv_temp.exp().clamp(max=100)
+    # on borne le paramètre avant l'exponentielle, pas après : `exp().clamp(max=100)` a une valeur finie mais
+    # une dérivée `0 * inf` = nan dès que l'exponentielle déborde (vérifié : nan à partir de log_inv_temp ~ 90)
+    logits = z1 @ z2.T * log_inv_temp.clamp(max=math.log(100)).exp()
     y = torch.arange(len(z1), device=z1.device)
     return (F.cross_entropy(logits, y) + F.cross_entropy(logits.T, y)) / 2
