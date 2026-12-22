@@ -141,8 +141,9 @@ def pertes(b, poids_croise):
     L["ae"] = ((z - mod.z_prime(c)) ** 2).sum(-1).mean()
 
     L["total"] = (L["nce_mus"] + L["nce_mol"] + L["fam"] + L["va"] + args.lam * L["ae"]
-                  + args.poids_gen * (L["rec_mus"].to(device) + L["rec_txt"] + L["rec_mol"]
-                                      + poids_croise * L["croise"]))
+                  + args.poids_gen * (L["rec_mus"].to(device) + L["rec_txt"] + L["rec_mol"]))
+    if poids_croise:  # au tout premier pas le poids vaut 0 : on n'ajoute rien, 0 * inf ferait un nan
+        L["total"] = L["total"] + args.poids_gen * poids_croise * L["croise"]
     return L
 
 
@@ -172,7 +173,7 @@ for ep in range(etat["epoque"], args.epoques + 1):
     debut = etat["pas"] if ep == etat["epoque"] else 0
     sous = torch.utils.data.Subset(lots, range(debut, len(lots)))
     print(f"époque {ep} : {len(lots)} pas, reprise au pas {debut}", flush=True)
-    somme, nb, t0 = {}, 0, time.time()
+    somme, compte, nb, saute, t0 = {}, {}, 0, 0, time.time()
     for b in donnees.chargeur(sous, args.processus):
         b = donnees.sur(b, device)
         poids_croise = min(1.0, etat["pas_total"] / max(1, args.echauffement))
@@ -180,25 +181,36 @@ for ep in range(etat["epoque"], args.epoques + 1):
             L = pertes(b, poids_croise)
         opt.zero_grad(set_to_none=True)
         L["total"].backward()
-        torch.nn.utils.clip_grad_norm_(params, 1.0)
-        opt.step()
+        norme = torch.nn.utils.clip_grad_norm_(params, 1.0)
+        # un seul gradient non fini rendrait la norme non finie, donc le facteur d'écrêtage aussi, et tous les
+        # poids deviendraient nan d'un coup : on préfère sauter le pas
+        if torch.isfinite(norme):
+            opt.step()
+        else:
+            saute += 1
         etat["pas"] += 1
         etat["pas_total"] += 1
         nb += 1
-        for k, v in L.items():
-            somme[k] = somme.get(k, 0.0) + float(v.detach())
+        for k, v in L.items():  # les moyennes ignorent les pas non finis, sinon un seul nan salit tout le journal
+            v = float(v.detach())
+            somme[k] = somme.get(k, 0.0) + (v if np.isfinite(v) else 0.0)
+            compte[k] = compte.get(k, 0) + int(np.isfinite(v))
         if nb % args.trace == 0:
             memoire = (max(torch.cuda.max_memory_allocated(i) for i in range(torch.cuda.device_count()))
                        / 2 ** 30 if device != "cpu" else 0)
             ligne_csv(f"{args.sortie}/pertes_pas.csv",
                       {"epoque": ep, "pas": etat["pas"], "pas_total": etat["pas_total"],
                        "croise_poids": round(poids_croise, 3), "s_par_pas": round((time.time() - t0) / nb, 2),
-                       "pic_memoire_go": round(memoire, 2)}
-                      | {k: round(v / nb, 4) for k, v in somme.items()})
-            print(f"  époque {ep} pas {etat['pas']} : total {somme['total'] / nb:.3f}  "
-                  + " ".join(f"{k}={somme[k] / nb:.3f}" for k in ["rec_mus", "rec_txt", "rec_mol", "croise",
-                                                                  "nce_mus", "fam", "va", "ae"])
-                  + f"  ({(time.time() - t0) / nb:.2f} s/pas, pic {memoire:.2f} Go)", flush=True)
+                       "pic_memoire_go": round(memoire, 2), "pas_sautes": saute,
+                       "pas_non_finis": nb - compte.get("total", 0)}
+                      | {k: round(v / max(compte[k], 1), 4) for k, v in somme.items()})
+            moy = lambda k: somme.get(k, 0.0) / max(compte.get(k, 0), 1)
+            print(f"  époque {ep} pas {etat['pas']} : total {moy('total'):.3f}  "
+                  + " ".join(f"{k}={moy(k):.3f}" for k in ["rec_mus", "rec_txt", "rec_mol", "croise",
+                                                           "nce_mus", "fam", "va", "ae"])
+                  + f"  ({(time.time() - t0) / nb:.2f} s/pas, pic {memoire:.2f} Go"
+                  + (f", {saute} pas sautés, {nb - compte.get('total', 0)} non finis" if saute or nb > compte.get("total", 0) else "")
+                  + ")", flush=True)
         if time.time() - t_point > args.minutes * 60:
             point("dernier.pt")
             t_point = time.time()
@@ -206,8 +218,8 @@ for ep in range(etat["epoque"], args.epoques + 1):
         if args.pas_max and etat["pas_total"] >= args.pas_max:
             break
     ligne_csv(f"{args.sortie}/pertes.csv",
-              {"epoque": ep, "pas": nb, "heures": round((time.time() - t0) / 3600, 2)}
-              | {k: round(v / max(nb, 1), 4) for k, v in somme.items()})
+              {"epoque": ep, "pas": nb, "heures": round((time.time() - t0) / 3600, 2), "pas_sautes": saute}
+              | {k: round(v / max(compte[k], 1), 4) for k, v in somme.items()})
     point("dernier.pt")
     point(f"epoque{ep}.pt", avec_opt=False)
     etat["epoque"], etat["pas"] = ep + 1, 0

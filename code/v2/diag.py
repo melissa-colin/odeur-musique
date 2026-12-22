@@ -2,6 +2,7 @@
   nice -n 19 /data1/mcolin006/conda/bin/conda run --no-capture-output -n odeur python -u diag.py
 Chaque section est indépendante : si l'une plante, les suivantes tournent quand même.
 """
+import argparse
 import traceback
 import torch
 import numpy as np
@@ -10,16 +11,28 @@ import donnees
 import modele
 import features
 
+p = argparse.ArgumentParser()
+p.add_argument("--sections", default="tout", help="clés séparées par des virgules : lot, bge, gnn, clap, modele, pertes, pas")
+p.add_argument("--gpu_musicgen", type=int, default=-1, help="carte de MusicGen, comme entrainer.py (-1 = la même)")
+p.add_argument("--pas", type=int, default=5, help="nombre de pas d'optimisation à faire")
+args = p.parse_args()
+choisies = args.sections.split(",")
+
 dev = "cuda" if torch.cuda.is_available() else "cpu"
+dev_mg = f"cuda:{args.gpu_musicgen}" if args.gpu_musicgen >= 0 and torch.cuda.is_available() else dev
 
 
-def section(titre, f):
+def section(cle, titre, f):
+    if args.sections != "tout" and cle not in choisies:
+        return
     print(f"\n=== {titre}")
     try:
         f()
     except Exception:
         print("  PLANTE :")
         traceback.print_exc()
+    if dev != "cpu":
+        torch.cuda.empty_cache()  # les sections se suivent : on rend la mémoire du modèle précédent
 
 
 def verif(nom, t):
@@ -158,13 +171,13 @@ def pertes_une_a_une():
         print(f"    {k:12s} {f:.4f}" + ("" if np.isfinite(f) else "   <-- NON FINIE"))
 
 
-section("tailles et entrées du lot", tailles)
-section("bge seul", bge_seul)
-section("réseau de graphe seul", gnn_seul)
-section("CLAP seul", clap_seul)
-section("modèle entier", modele_entier)
+section("lot", "tailles et entrées du lot", tailles)
+section("bge", "bge seul", bge_seul)
+section("gnn", "réseau de graphe seul", gnn_seul)
+section("clap", "CLAP seul", clap_seul)
+section("modele", "modèle entier", modele_entier)
 
-section("pertes, lot entier en mode train sous bfloat16", pertes_une_a_une)
+section("pertes", "pertes, lot entier en mode train sous bfloat16", pertes_une_a_une)
 
 
 def pas_optimisation():
@@ -173,7 +186,7 @@ def pas_optimisation():
     un seul nan contamine les 50 pas suivants) et les paramètres dont le gradient ou la valeur devient non fini."""
     import torch.nn.functional as F
     cfg = {"vocab_smiles": vocab, "n_c": 23, "couches": 4, "k_prefixe": 8, "L_musique": 8, "lm": "distilgpt2"}
-    mod = modele.construire(cfg, device=dev, device_musicgen=dev)
+    mod = modele.construire(cfg, device=dev, device_musicgen=dev_mg)
     mod.train()
     mg = mod.dec_musique.musicgen
     noms_enc = ("clap.", "bge.", "dec_texte.lm.")
@@ -198,15 +211,15 @@ def pas_optimisation():
         for n, z in [("z_a", z_a), ("z_tm", z_tm), ("z_m", z_m), ("z_tl", z_tl), ("z_p", z_p)]:
             if not torch.isfinite(z).all():
                 print(f"      {n} NON FINI en sortie d'encodeur")
-        codes = modele.codes_encodec(mg, b["mus"]["y32"].to(dev))[:, :500]
+        codes = modele.codes_encodec(mg, b["mus"]["y32"].to(dev_mg))[:, :500]
         L["nce_mus"] = modele.infonce(z_a, z_tm, mod.log_inv_temp)
         L["nce_mol"] = modele.infonce(z_m, z_tl, mod.log_inv_temp)
-        L["rec_mus"] = mod.dec_musique.perte_musicgen(z_a, codes)
+        L["rec_mus"] = mod.dec_musique.perte_musicgen(z_a.to(dev_mg), codes).to(dev)
         L["rec_txt"] = (mod.dec_texte.perte_texte(z_tm, b["mus_txt"]["fiches"])
                         + mod.dec_texte.perte_texte(z_tl, b["mol_txt"]["fiches"])
                         + mod.dec_texte.perte_texte(z_p, b["parf_txt"]["fiches"])) / 3
         L["rec_mol"] = mod.dec_molecule.perte_smiles(z_m, b["mol"]["smiles"])
-        L["croise"] = (mod.dec_musique.perte_musicgen(z_tm, codes)
+        L["croise"] = (mod.dec_musique.perte_musicgen(z_tm.to(dev_mg), codes).to(dev)
                        + mod.dec_texte.perte_texte(z_a, b["mus_txt"]["fiches"])
                        + mod.dec_molecule.perte_smiles(z_tl, b["mol"]["smiles"])
                        + mod.dec_texte.perte_texte(z_m, b["mol_txt"]["fiches"])) / 4
@@ -226,7 +239,7 @@ def pas_optimisation():
                       + L["rec_mus"] + L["rec_txt"] + L["rec_mol"] + poids_croise * L["croise"])
         return L
 
-    for pas in range(5):
+    for pas in range(args.pas):
         b = gros[pas]
         poids_croise = min(1.0, pas / 2000)
         print(f"\n  --- pas {pas} (poids croisé {poids_croise})")
@@ -252,4 +265,4 @@ def pas_optimisation():
             break
 
 
-section("vrais pas d'optimisation", pas_optimisation)
+section("pas", "vrais pas d'optimisation", pas_optimisation)
