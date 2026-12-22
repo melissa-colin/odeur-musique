@@ -165,3 +165,91 @@ section("CLAP seul", clap_seul)
 section("modèle entier", modele_entier)
 
 section("pertes, lot entier en mode train sous bfloat16", pertes_une_a_une)
+
+
+def pas_optimisation():
+    """Le cœur du diagnostic : quelques vrais pas (avant, arrière, optimiseur) sur de vrais lots successifs,
+    avec les pertes affichées pas par pas (le journal d'entrainer.py ne montre que des moyennes glissantes, où
+    un seul nan contamine les 50 pas suivants) et les paramètres dont le gradient ou la valeur devient non fini."""
+    import torch.nn.functional as F
+    cfg = {"vocab_smiles": vocab, "n_c": 23, "couches": 4, "k_prefixe": 8, "L_musique": 8, "lm": "distilgpt2"}
+    mod = modele.construire(cfg, device=dev, device_musicgen=dev)
+    mod.train()
+    mg = mod.dec_musique.musicgen
+    noms_enc = ("clap.", "bge.", "dec_texte.lm.")
+    nommes = [(n, p) for n, p in mod.named_parameters() if p.requires_grad]
+    nommes += [("musicgen." + n, p) for n, p in mg.named_parameters() if p.requires_grad]
+    groupes = [{"params": [p for n, p in nommes if n.startswith(noms_enc)], "lr": 2e-5},
+               {"params": [p for n, p in nommes if not n.startswith(noms_enc) and not n.startswith("musicgen.")],
+                "lr": 1e-4},
+               {"params": [p for n, p in nommes if n.startswith("musicgen.")], "lr": 2e-5}]
+    opt = torch.optim.AdamW(groupes, lr=1e-4, weight_decay=0.01)
+    params = [p for _, p in nommes]
+
+    gros = donnees.Lots(D, "train", vocab, n_mus=24, n_mol=8, n_parf=16, n_mush=8)
+
+    def pertes(b, poids_croise):
+        L = {}
+        z_a = mod.encoder("audio", sur(b["mus"]))
+        z_tm = mod.encoder("texte", sur(b["mus_txt"]))
+        z_m = mod.encoder("mol", sur(b["mol"]))
+        z_tl = mod.encoder("texte", sur(b["mol_txt"]))
+        z_p = mod.encoder("texte", sur(b["parf_txt"]))
+        for n, z in [("z_a", z_a), ("z_tm", z_tm), ("z_m", z_m), ("z_tl", z_tl), ("z_p", z_p)]:
+            if not torch.isfinite(z).all():
+                print(f"      {n} NON FINI en sortie d'encodeur")
+        codes = modele.codes_encodec(mg, b["mus"]["y32"].to(dev))[:, :500]
+        L["nce_mus"] = modele.infonce(z_a, z_tm, mod.log_inv_temp)
+        L["nce_mol"] = modele.infonce(z_m, z_tl, mod.log_inv_temp)
+        L["rec_mus"] = mod.dec_musique.perte_musicgen(z_a, codes)
+        L["rec_txt"] = (mod.dec_texte.perte_texte(z_tm, b["mus_txt"]["fiches"])
+                        + mod.dec_texte.perte_texte(z_tl, b["mol_txt"]["fiches"])
+                        + mod.dec_texte.perte_texte(z_p, b["parf_txt"]["fiches"])) / 3
+        L["rec_mol"] = mod.dec_molecule.perte_smiles(z_m, b["mol"]["smiles"])
+        L["croise"] = (mod.dec_musique.perte_musicgen(z_tm, codes)
+                       + mod.dec_texte.perte_texte(z_a, b["mus_txt"]["fiches"])
+                       + mod.dec_molecule.perte_smiles(z_tl, b["mol"]["smiles"])
+                       + mod.dec_texte.perte_texte(z_m, b["mol_txt"]["fiches"])) / 4
+        L["fam"] = F.binary_cross_entropy_with_logits(mod.c(z_p)[:, :21],
+                                                      torch.from_numpy(b["parf_fam"]).to(dev))
+        z = torch.cat([z_a, z_tm, z_m, z_tl, z_p])
+        va, w = [], []
+        for nom, k in [("mus", 2), ("mol", 2), ("parf", 1)]:
+            a, bb = donnees.poids_va(b[f"{nom}_va"], b[f"{nom}_vah"])
+            va.append(torch.from_numpy(a).to(dev).repeat(k, 1))
+            w.append(torch.from_numpy(bb).to(dev).repeat(k, 1))
+        va, w = torch.cat(va), torch.cat(w)
+        c = mod.c(z)
+        L["va"] = (w * (torch.sigmoid(c[:, 21:]) - va) ** 2).sum() / w.sum().clamp(min=1)
+        L["ae"] = ((z - mod.z_prime(c)) ** 2).sum(-1).mean()
+        L["total"] = (L["nce_mus"] + L["nce_mol"] + L["fam"] + L["va"] + L["ae"]
+                      + L["rec_mus"] + L["rec_txt"] + L["rec_mol"] + poids_croise * L["croise"])
+        return L
+
+    for pas in range(5):
+        b = gros[pas]
+        poids_croise = min(1.0, pas / 2000)
+        print(f"\n  --- pas {pas} (poids croisé {poids_croise})")
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=(dev != "cpu")):
+            L = pertes(b, poids_croise)
+        print("    " + "  ".join(f"{k}={float(v):.3f}" for k, v in L.items()))
+        mauvaises = [k for k, v in L.items() if not np.isfinite(float(v))]
+        if mauvaises:
+            print(f"    PERTES NON FINIES : {mauvaises}")
+        opt.zero_grad(set_to_none=True)
+        L["total"].backward()
+        sans = [n for n, p in nommes if p.grad is None]
+        nonfini = [n for n, p in nommes if p.grad is not None and not torch.isfinite(p.grad).all()]
+        norme = torch.nn.utils.clip_grad_norm_(params, 1.0)
+        print(f"    log_inv_temp={float(mod.log_inv_temp):.3f}  norme du gradient={float(norme):.4g}")
+        print(f"    sans gradient : {len(sans)}/{len(nommes)}" + (f"  ex. {sans[:3]}" if sans else ""))
+        print(f"    gradient non fini : {len(nonfini)}" + (f"  ex. {nonfini[:5]}" if nonfini else "  aucun"))
+        opt.step()
+        casse = [n for n, p in nommes if not torch.isfinite(p).all()]
+        print(f"    poids non finis après le pas : {len(casse)}" + (f"  ex. {casse[:5]}" if casse else "  aucun"))
+        if mauvaises or nonfini or casse:
+            print("    -> première casse détectée ici, on s'arrête")
+            break
+
+
+section("vrais pas d'optimisation", pas_optimisation)
