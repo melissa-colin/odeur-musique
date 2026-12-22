@@ -15,9 +15,15 @@ p = argparse.ArgumentParser()
 p.add_argument("--sections", default="tout", help="clés séparées par des virgules : lot, bge, gnn, clap, modele, pertes, pas")
 p.add_argument("--gpu_musicgen", type=int, default=-1, help="carte de MusicGen, comme entrainer.py (-1 = la même)")
 p.add_argument("--pas", type=int, default=5, help="nombre de pas d'optimisation à faire")
+p.add_argument("--anomalie", type=int, default=-1,
+               help="à partir de ce pas, detect_anomaly : dit quelle opération du passage avant a produit le nan")
+p.add_argument("--terme", type=int, default=-1,
+               help="à partir de ce pas, backward perte par perte : dit quelle perte porte le gradient non fini")
 args = p.parse_args()
 choisies = args.sections.split(",")
 
+torch.manual_seed(0)
+np.random.seed(0)
 dev = "cuda" if torch.cuda.is_available() else "cpu"
 dev_mg = f"cuda:{args.gpu_musicgen}" if args.gpu_musicgen >= 0 and torch.cuda.is_available() else dev
 
@@ -40,6 +46,17 @@ def verif(nom, t):
     mauvais = (~torch.isfinite(t)).any(-1)
     print(f"  {nom:22s} {tuple(t.shape)}  lignes non finies : {mauvais.sum().item()}/{len(t)}"
           + (f"  -> {torch.nonzero(mauvais).flatten().tolist()}" if mauvais.any() else "  ok"))
+
+
+def par_branche(noms):
+    """Compte les paramètres par branche plutôt que d'en lister les premiers : named_parameters est trié, donc
+    les cinq premiers tombent toujours dans bge et ne disent rien de l'origine du nan."""
+    gros = ("clap.", "bge.", "dec_texte.", "dec_musique.", "dec_molecule.", "musicgen.")
+    c = {}
+    for n in noms:
+        b = ".".join(n.split(".")[:2]) if n.startswith(gros) else n.split(".")[0]
+        c[b] = c.get(b, 0) + 1
+    return " ".join(f"{k}={v}" for k, v in sorted(c.items(), key=lambda x: -x[1]))
 
 
 D = donnees.tables()
@@ -245,23 +262,33 @@ def pas_optimisation():
         b = gros[pas]
         poids_croise = min(1.0, pas / 2000)
         print(f"\n  --- pas {pas} (poids croisé {poids_croise})")
-        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=(dev != "cpu")):
-            L = pertes(b, poids_croise)
-        print("    " + "  ".join(f"{k}={float(v):.3f}" for k, v in L.items()))
-        mauvaises = [k for k, v in L.items() if not np.isfinite(float(v))]
-        if mauvaises:
-            print(f"    PERTES NON FINIES : {mauvaises}")
-        opt.zero_grad(set_to_none=True)
-        L["total"].backward()
+        anomalie = 0 <= args.anomalie <= pas
+        terme = 0 <= args.terme <= pas
+        with torch.autograd.set_detect_anomaly(anomalie):
+            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=(dev != "cpu")):
+                L = pertes(b, poids_croise)
+            print("    " + "  ".join(f"{k}={float(v):.3f}" for k, v in L.items()))
+            mauvaises = [k for k, v in L.items() if not np.isfinite(float(v))]
+            if mauvaises:
+                print(f"    PERTES NON FINIES : {mauvaises}")
+            if terme:  # une perte à la fois : celle qui salit les gradients se désigne toute seule
+                for k in [k for k in L if k != "total"]:
+                    opt.zero_grad(set_to_none=True)
+                    L[k].backward(retain_graph=True)
+                    sales = [n for n, p in nommes if p.grad is not None and not torch.isfinite(p.grad).all()]
+                    print(f"      {k:9s} -> {len(sales)} gradients non finis"
+                          + (f"  [{par_branche(sales)}]" if sales else ""))
+            opt.zero_grad(set_to_none=True)
+            L["total"].backward()
         sans = [n for n, p in nommes if p.grad is None]
         nonfini = [n for n, p in nommes if p.grad is not None and not torch.isfinite(p.grad).all()]
         norme = torch.nn.utils.clip_grad_norm_(params, 1.0)
         print(f"    log_inv_temp={float(mod.log_inv_temp):.3f}  norme du gradient={float(norme):.4g}")
         print(f"    sans gradient : {len(sans)}/{len(nommes)}" + (f"  ex. {sans[:3]}" if sans else ""))
-        print(f"    gradient non fini : {len(nonfini)}" + (f"  ex. {nonfini[:5]}" if nonfini else "  aucun"))
+        print(f"    gradient non fini : {len(nonfini)}" + (f"  [{par_branche(nonfini)}]" if nonfini else "  aucun"))
         opt.step()
         casse = [n for n, p in nommes if not torch.isfinite(p).all()]
-        print(f"    poids non finis après le pas : {len(casse)}" + (f"  ex. {casse[:5]}" if casse else "  aucun"))
+        print(f"    poids non finis après le pas : {len(casse)}" + (f"  [{par_branche(casse)}]" if casse else "  aucun"))
         if mauvaises or nonfini or casse:
             print("    -> première casse détectée ici, on s'arrête")
             break
