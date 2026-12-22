@@ -86,7 +86,7 @@ class ReseauMolecule(nn.Module):
         h = F.gelu(self.entree(atomes))
         for msg, maj, nm in zip(self.message, self.maj, self.norme):
             m = F.gelu(msg(torch.cat([h[aretes[0]], h[aretes[1]], liaisons], -1)))
-            recu = torch.zeros_like(h).index_add_(0, aretes[1], m)
+            recu = torch.zeros_like(h, dtype=m.dtype).index_add_(0, aretes[1], m)  # m est en bf16 sous autocast
             h = nm(h + F.gelu(maj(torch.cat([h, recu], -1))))
         n, d = n_molecules, h.shape[1]
         compte = torch.zeros(n, dtype=h.dtype, device=h.device).index_add_(0, lot, torch.ones_like(lot, dtype=h.dtype))
