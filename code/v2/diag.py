@@ -199,7 +199,9 @@ def pas_optimisation():
     opt = torch.optim.AdamW(groupes, lr=1e-4, weight_decay=0.01)
     params = [p for _, p in nommes]
 
-    gros = donnees.Lots(D, "train", vocab, n_mus=24, n_mol=8, n_parf=16, n_mush=8)
+    # mêmes lots que l'entraînement réel (graine 0, époque 1) : si le nan dépend des données, il faut le
+    # même tirage pour retomber sur le lot fautif
+    gros = donnees.Lots(D, "train", vocab, n_mus=24, n_mol=8, n_parf=16, n_mush=8, graine=0, epoque=1)
 
     def pertes(b, poids_croise):
         L = {}
