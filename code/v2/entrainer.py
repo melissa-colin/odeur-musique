@@ -157,6 +157,18 @@ def point(nom, avec_opt=True):
     modele.sauver_point(f"{args.sortie}/{nom}", pt)
 
 
+def normes_gradient():
+    """Norme du gradient par branche, avant écrêtage. Utile à deux titres : si une seule branche domine, un
+    écrêtage global à 1 la privilégie et les autres n'apprennent presque plus ; et une branche dont la norme
+    s'emballe est celle qui débordera un jour en bfloat16."""
+    c = {}
+    for n, p_ in list(mod.named_parameters()) + [("musicgen." + n, q) for n, q in mg.named_parameters()]:
+        if p_.grad is not None:
+            b = ".".join(n.split(".")[:2]) if n.startswith(("clap.", "bge.", "dec_", "musicgen.")) else n.split(".")[0]
+            c[b] = c.get(b, 0.0) + float(p_.grad.detach().float().pow(2).sum())
+    return {f"n_{k}": round(v ** 0.5, 2) for k, v in sorted(c.items())}
+
+
 def ligne_csv(chemin, ligne):
     neuf = not os.path.exists(chemin)
     with open(chemin, "a", newline="") as f:
@@ -181,6 +193,7 @@ for ep in range(etat["epoque"], args.epoques + 1):
             L = pertes(b, poids_croise)
         opt.zero_grad(set_to_none=True)
         L["total"].backward()
+        branches = normes_gradient() if (nb + 1) % args.trace == 0 else {}
         norme = torch.nn.utils.clip_grad_norm_(params, 1.0)
         # un seul gradient non fini rendrait la norme non finie, donc le facteur d'écrêtage aussi, et tous les
         # poids deviendraient nan d'un coup : on préfère sauter le pas
@@ -202,13 +215,13 @@ for ep in range(etat["epoque"], args.epoques + 1):
                       {"epoque": ep, "pas": etat["pas"], "pas_total": etat["pas_total"],
                        "croise_poids": round(poids_croise, 3), "s_par_pas": round((time.time() - t0) / nb, 2),
                        "pic_memoire_go": round(memoire, 2), "pas_sautes": saute,
-                       "pas_non_finis": nb - compte.get("total", 0)}
-                      | {k: round(v / max(compte[k], 1), 4) for k, v in somme.items()})
+                       "pas_non_finis": nb - compte.get("total", 0), "norme_gradient": round(float(norme), 2)}
+                      | {k: round(v / max(compte[k], 1), 4) for k, v in somme.items()} | branches)
             moy = lambda k: somme.get(k, 0.0) / max(compte.get(k, 0), 1)
             print(f"  époque {ep} pas {etat['pas']} : total {moy('total'):.3f}  "
                   + " ".join(f"{k}={moy(k):.3f}" for k in ["rec_mus", "rec_txt", "rec_mol", "croise",
                                                            "nce_mus", "fam", "va", "ae"])
-                  + f"  ({(time.time() - t0) / nb:.2f} s/pas, pic {memoire:.2f} Go"
+                  + f"  (|g| {float(norme):.1f}, {(time.time() - t0) / nb:.2f} s/pas, pic {memoire:.2f} Go"
                   + (f", {saute} pas sautés, {nb - compte.get('total', 0)} non finis" if saute or nb > compte.get("total", 0) else "")
                   + ")", flush=True)
         if time.time() - t_point > args.minutes * 60:
