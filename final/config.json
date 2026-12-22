@@ -1,0 +1,41 @@
+{
+ "sortie": "/data1/mcolin006/odeur-musique/resultats/modele/drop03_p10",
+ "lam": 1.0,
+ "sans_va": false,
+ "sans_molecules": false,
+ "dropout_mol": 0.3,
+ "epochs": 60,
+ "patience": 10,
+ "graine": 0,
+ "modalites": [
+  "audio",
+  "texte",
+  "mol"
+ ],
+ "n_c": 23,
+ "familles": [
+  "Animal",
+  "Aquatic",
+  "Chypre",
+  "Citrus",
+  "Creamy",
+  "Earthy",
+  "Floral",
+  "Fougère",
+  "Fresh",
+  "Fruity",
+  "Gourmand",
+  "Green",
+  "Leathery",
+  "Oriental",
+  "Powdery",
+  "Resinous",
+  "Smoky",
+  "Spicy",
+  "Sweet",
+  "Synthetic",
+  "Woody"
+ ],
+ "meilleure_epoque": 60,
+ "meilleure_rappel10_val": 0.521
+}
