@@ -1,0 +1,3 @@
+# vidéos trouvées mais fausses (vérifiées à la main dans recherche.csv) : exclues du calcul CLAP
+all_you_need_is_love
+my_favourite_things

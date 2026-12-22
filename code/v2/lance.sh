@@ -1,0 +1,66 @@
+#!/bin/bash
+# Entraînement de la v2 sur deepeirb, avec reprise automatique et suivi sans SSH.
+#
+#   ./lance.sh                 # entraîne (ou reprend) le modèle « base » et le suit
+#   ./lance.sh base 4          # idem, en évaluant le dernier point toutes les 4 heures
+#   ./lance.sh base 0          # une seule évaluation du dernier point, sans entraîner
+#
+# Relancer le script reprend l'entraînement là où il s'était arrêté (entrainer.py lit dernier.pt).
+# Les deux cartes servent : les encodeurs et le tronc sur la 0, MusicGen sur la 1.
+# Les résultats agrégés (pertes, évaluations, exemples, journaux ; jamais les .pt) sont copiés dans envoi_v2/.
+
+cd "$(dirname "$0")" || exit 1
+NOM=${1:-base}
+HEURES=${2:-4}
+
+RACINE=/data1/mcolin006/odeur-musique
+export ODEUR_RACINE=$RACINE
+export HF_HOME=$RACINE/hf_cache
+export CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-0,1}
+export TOKENIZERS_PARALLELISM=false
+PY="nice -n 19 /data1/mcolin006/conda/bin/conda run --no-capture-output -n odeur python -u"
+SORTIE=$RACINE/resultats/v2/$NOM
+ENVOI=$RACINE/envoi_v2/$NOM
+mkdir -p "$SORTIE" "$ENVOI"
+
+envoyer() {
+  # pertes, config, résultats d'évaluation, exemples, journaux : tout sauf les poids
+  rsync -a --delete --exclude '*.pt' --exclude '*.pt.tmp' "$SORTIE/" "$ENVOI/"
+  ls -l "$SORTIE" > "$ENVOI/points.txt"
+  date > "$ENVOI/derniere_copie.txt"
+}
+
+evaluer() {
+  # l'évaluation tourne à côté de l'entraînement, sur la carte 0 seulement (MusicGen s'entraîne sur la 1).
+  # Si elle manque de mémoire, elle échoue seule : l'entraînement n'est pas touché, et le journal le dit.
+  if [ -f "$SORTIE/dernier.pt" ]; then
+    echo "=== évaluation du dernier point ($(date +%H:%M))"
+    CUDA_VISIBLE_DEVICES=0 $PY evaluer.py --modele "$SORTIE" --point dernier.pt \
+        >> "$SORTIE/evaluation.log" 2>&1
+    envoyer
+  fi
+}
+
+if [ "$HEURES" = "0" ]; then
+  evaluer
+  exit 0
+fi
+
+if pgrep -f "entrainer.py --sortie $SORTIE" > /dev/null; then
+  echo "entraînement déjà en cours, on se contente de suivre"
+else
+  echo "=== entraînement (reprise automatique s'il y a un dernier.pt)"
+  $PY entrainer.py --sortie "$SORTIE" --gpu_musicgen 1 \
+      --n_mus 24 --n_mol 8 --n_parf 16 --n_mush 8 \
+      --epoques 3 --minutes 20 --trace 50 \
+      >> "$SORTIE/entrainement.log" 2>&1 &
+fi
+
+# suivi : on évalue le dernier point de temps en temps, pour avoir toujours quelque chose de montrable
+while pgrep -f "entrainer.py --sortie $SORTIE" > /dev/null; do
+  envoyer
+  sleep $((HEURES * 3600))
+  evaluer
+done
+evaluer
+echo "=== fini, résultats dans $ENVOI"
