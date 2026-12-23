@@ -60,8 +60,11 @@ else
       $PY entrainer.py --sortie "$SORTIE" --gpu_musicgen 1 \
           --n_mus 24 --n_mol 8 --n_parf 16 --n_mush 8 \
           --epoques 3 --minutes 20 --trace 50 \
-          >> "$SORTIE/entrainement.log" 2>&1 && break
-      echo "=== arrêt imprévu, relance $essai dans 2 min ($(date))" >> "$SORTIE/entrainement.log"
+          >> "$SORTIE/entrainement.log" 2>&1
+      code=$?
+      # 0 = fini ; 3 = point de sauvegarde abîmé, relancer n'y changerait rien et masquerait l'arrêt
+      if [ $code -eq 0 ] || [ $code -eq 3 ]; then break; fi
+      echo "=== arrêt imprévu (code $code), relance $essai dans 2 min ($(date))" >> "$SORTIE/entrainement.log"
       sleep 120
     done
   ) &

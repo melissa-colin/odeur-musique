@@ -88,7 +88,7 @@ if os.path.exists(f"{args.sortie}/dernier.pt"):
     if casses:
         print(f"dernier.pt contient {len(casses)} tenseurs non finis sur {len(pt['etat'])} : on s'arrête plutôt "
               f"que de reprendre dessus. Renommez le dossier de sortie pour repartir de zéro.", flush=True)
-        exit(1)
+        exit(3)  # code distinct : lance.sh ne doit pas relancer en boucle sur un point qui restera abîmé
     mod.charger_etat(pt["etat"])
     # si le code a changé entre deux lancements, les groupes de l'optimiseur peuvent ne plus correspondre :
     # on préfère repartir avec un optimiseur neuf plutôt que de perdre des jours d'entraînement
@@ -199,7 +199,9 @@ for ep in range(etat["epoque"], args.epoques + 1):
             L = pertes(b, poids_croise)
         opt.zero_grad(set_to_none=True)
         L["total"].backward()
-        branches = normes_gradient() if (nb + 1) % args.trace == 0 else {}
+        # avant l'écrêtage : s'il y a un nan, l'écrêtage abîme tous les gradients et on ne saurait plus d'où
+        # il venait. Un passage de plus sur les gradients coûte quelques millisecondes sur 9 s de pas.
+        branches = normes_gradient()
         norme = torch.nn.utils.clip_grad_norm_(params, 1.0)
         # un seul gradient non fini rendrait la norme non finie, donc le facteur d'écrêtage aussi, et tous les
         # poids deviendraient nan d'un coup : on préfère sauter le pas
@@ -207,6 +209,11 @@ for ep in range(etat["epoque"], args.epoques + 1):
             opt.step()
         else:
             saute += 1
+            if saute <= 20:  # les vingt premiers : de quelle branche vient le gradient non fini
+                coupables = [k for k, v in branches.items() if not np.isfinite(v)]
+                print(f"  pas {etat['pas'] + 1} sauté : norme {'inf' if torch.isinf(norme) else 'nan'}, "
+                      f"branches non finies : {coupables or 'aucune (débordement du cumul seulement)'}",
+                      flush=True)
         etat["pas"] += 1
         etat["pas_total"] += 1
         nb += 1
