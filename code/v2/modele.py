@@ -223,8 +223,11 @@ def codes_encodec(mg, y):
 def construire(cfg, device="cpu", device_musicgen=None):
     """Modèle + MusicGen attaché. MusicGen peut aller sur une autre carte (deepeirb en a deux) : c'est lui qui
     prend le plus de mémoire, et le gradient traverse les cartes tout seul."""
+    # cumul en float64 : en float32 le processeur se trompe de 2e-3 sur les grandes matrices d'embeddings
+    # (39 M d'éléments), ce qui suffisait à faire crier le garde-fou ci-dessous à tort
+    norme = lambda p: float(p.detach().pow(2).sum(dtype=torch.float64)) ** 0.5
     mod = Modele(cfg["vocab_smiles"], cfg["n_c"], cfg["couches"], cfg["k_prefixe"], cfg["L_musique"], cfg["lm"])
-    normes = {n: float(p.detach().float().norm()) for n, p in mod.named_parameters()}
+    normes = {n: norme(p) for n, p in mod.named_parameters()}
     mod = mod.to(device)
     dmg = device_musicgen or device
     # le décodeur musique suit MusicGen, mais on l'y déplace **par le processeur** : une copie directe d'une
@@ -235,7 +238,7 @@ def construire(cfg, device="cpu", device_musicgen=None):
     mod.affiner_leger()
     # garde-fou : des poids silencieusement mis à zéro par un déplacement ne se voient nulle part ailleurs
     casses = [n for n, p in mod.named_parameters()
-              if abs(float(p.detach().float().norm()) - normes[n]) > 1e-3 * (normes[n] + 1)]
+              if abs(norme(p) - normes[n]) > 1e-3 * (normes[n] + 1)]
     if casses:
         print(f"{len(casses)} poids abîmés par le placement sur les cartes, ex. {casses[:5]} : "
               f"les copies directes entre cartes sont cassées sur cette machine.", flush=True)
