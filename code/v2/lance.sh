@@ -6,6 +6,10 @@
 #   ./lance.sh base 0          # une seule évaluation du dernier point, sans entraîner
 #
 # Relancer le script reprend l'entraînement là où il s'était arrêté (entrainer.py lit dernier.pt).
+#
+# Pour arrêter : tuer d'abord ce script et son sous-shell de relance, seulement ensuite entrainer.py.
+# Dans l'autre ordre, le sous-shell voit un code non nul (SIGTERM) et relance l'entraînement deux minutes
+# plus tard, en plus de celui qu'on vient de lancer à la main.
 # Les deux cartes servent : les encodeurs et le tronc sur la 0, MusicGen sur la 1.
 # Les résultats agrégés (pertes, évaluations, exemples, journaux ; jamais les .pt) sont copiés dans envoi_v2/.
 
