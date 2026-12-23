@@ -224,11 +224,22 @@ def construire(cfg, device="cpu", device_musicgen=None):
     """Modèle + MusicGen attaché. MusicGen peut aller sur une autre carte (deepeirb en a deux) : c'est lui qui
     prend le plus de mémoire, et le gradient traverse les cartes tout seul."""
     mod = Modele(cfg["vocab_smiles"], cfg["n_c"], cfg["couches"], cfg["k_prefixe"], cfg["L_musique"], cfg["lm"])
+    normes = {n: float(p.detach().float().norm()) for n, p in mod.named_parameters()}
     mod = mod.to(device)
     dmg = device_musicgen or device
+    # le décodeur musique suit MusicGen, mais on l'y déplace **par le processeur** : une copie directe d'une
+    # carte à l'autre arrive à zéro sur deepeirb, et deux matrices nulles ne peuvent plus jamais apprendre
+    # (GELU(0) = 0, donc le gradient des deux couches est nul et l'adaptateur reste mort pour toujours)
+    mod.dec_musique.cpu().to(dmg)
     mod.dec_musique.attacher_musicgen(dmg)
-    mod.dec_musique.to(dmg)  # la couche d'entrée du décodeur musique suit MusicGen
     mod.affiner_leger()
+    # garde-fou : des poids silencieusement mis à zéro par un déplacement ne se voient nulle part ailleurs
+    casses = [n for n, p in mod.named_parameters()
+              if abs(float(p.detach().float().norm()) - normes[n]) > 1e-3 * (normes[n] + 1)]
+    if casses:
+        print(f"{len(casses)} poids abîmés par le placement sur les cartes, ex. {casses[:5]} : "
+              f"les copies directes entre cartes sont cassées sur cette machine.", flush=True)
+        exit(3)
     return mod
 
 
