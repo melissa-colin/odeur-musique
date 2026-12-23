@@ -18,6 +18,9 @@ export ODEUR_RACINE=$RACINE
 export HF_HOME=$RACINE/hf_cache
 export CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-0,1}
 export TOKENIZERS_PARALLELISM=false
+# MusicGen remplit presque sa carte (47 Go réservés sur 49) : cet allocateur réduit beaucoup la fragmentation,
+# donc le risque de manquer de mémoire sur un lot un peu plus gros que les autres.
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 PY="nice -n 19 /data1/mcolin006/conda/bin/conda run --no-capture-output -n odeur python -u"
 SORTIE=$RACINE/resultats/v2/$NOM
 ENVOI=$RACINE/envoi_v2/$NOM
@@ -50,14 +53,23 @@ if pgrep -f "entrainer.py --sortie $SORTIE" > /dev/null; then
   echo "entraînement déjà en cours, on se contente de suivre"
 else
   echo "=== entraînement (reprise automatique s'il y a un dernier.pt)"
-  $PY entrainer.py --sortie "$SORTIE" --gpu_musicgen 1 \
-      --n_mus 24 --n_mol 8 --n_parf 16 --n_mush 8 \
-      --epoques 3 --minutes 20 --trace 50 \
-      >> "$SORTIE/entrainement.log" 2>&1 &
+  # L'entraînement dure des jours sans surveillance : une sortie non nulle (mémoire, plantage) est relancée
+  # toute seule, et entrainer.py repart du dernier point — en refusant de reprendre sur un point abîmé.
+  (
+    for essai in $(seq 1 50); do
+      $PY entrainer.py --sortie "$SORTIE" --gpu_musicgen 1 \
+          --n_mus 24 --n_mol 8 --n_parf 16 --n_mush 8 \
+          --epoques 3 --minutes 20 --trace 50 \
+          >> "$SORTIE/entrainement.log" 2>&1 && break
+      echo "=== arrêt imprévu, relance $essai dans 2 min ($(date))" >> "$SORTIE/entrainement.log"
+      sleep 120
+    done
+  ) &
+  ENTRAINEUR=$!
 fi
 
 # suivi : on évalue le dernier point de temps en temps, pour avoir toujours quelque chose de montrable
-while pgrep -f "entrainer.py --sortie $SORTIE" > /dev/null; do
+while kill -0 "${ENTRAINEUR:-0}" 2>/dev/null || pgrep -f "entrainer.py --sortie $SORTIE" > /dev/null; do
   envoyer
   sleep $((HEURES * 3600))
   evaluer
