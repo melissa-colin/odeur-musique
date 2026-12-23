@@ -230,15 +230,15 @@ def pas_optimisation():
         for n, z in [("z_a", z_a), ("z_tm", z_tm), ("z_m", z_m), ("z_tl", z_tl), ("z_p", z_p)]:
             if not torch.isfinite(z).all():
                 print(f"      {n} NON FINI en sortie d'encodeur")
-        codes = modele.codes_encodec(mg, b["mus"]["y32"].to(dev_mg))[:, :500]
+        codes = modele.codes_encodec(mg, modele.vers(b["mus"]["y32"], dev_mg))[:, :500]
         L["nce_mus"] = modele.infonce(z_a, z_tm, mod.log_inv_temp)
         L["nce_mol"] = modele.infonce(z_m, z_tl, mod.log_inv_temp)
-        L["rec_mus"] = mod.dec_musique.perte_musicgen(z_a.to(dev_mg), codes).to(dev)
+        L["rec_mus"] = modele.vers(mod.dec_musique.perte_musicgen(modele.vers(z_a, dev_mg), codes), dev)
         L["rec_txt"] = (mod.dec_texte.perte_texte(z_tm, b["mus_txt"]["fiches"])
                         + mod.dec_texte.perte_texte(z_tl, b["mol_txt"]["fiches"])
                         + mod.dec_texte.perte_texte(z_p, b["parf_txt"]["fiches"])) / 3
         L["rec_mol"] = mod.dec_molecule.perte_smiles(z_m, b["mol"]["smiles"])
-        L["croise"] = (mod.dec_musique.perte_musicgen(z_tm.to(dev_mg), codes).to(dev)
+        L["croise"] = (modele.vers(mod.dec_musique.perte_musicgen(modele.vers(z_tm, dev_mg), codes), dev)
                        + mod.dec_texte.perte_texte(z_a, b["mus_txt"]["fiches"])
                        + mod.dec_molecule.perte_smiles(z_tl, b["mol"]["smiles"])
                        + mod.dec_texte.perte_texte(z_m, b["mol_txt"]["fiches"])) / 4
@@ -282,7 +282,7 @@ def pas_optimisation():
             L["total"].backward()
         sans = [n for n, p in nommes if p.grad is None]
         nonfini = [n for n, p in nommes if p.grad is not None and not torch.isfinite(p.grad).all()]
-        norme = torch.nn.utils.clip_grad_norm_(params, 1.0)
+        norme = torch.tensor(modele.ecreter(params, 1.0))
         print(f"    log_inv_temp={float(mod.log_inv_temp):.3f}  norme du gradient={float(norme):.4g}")
         print(f"    sans gradient : {len(sans)}/{len(nommes)}" + (f"  ex. {sans[:3]}" if sans else ""))
         print(f"    gradient non fini : {len(nonfini)}" + (f"  [{par_branche(nonfini)}]" if nonfini else "  aucun"))

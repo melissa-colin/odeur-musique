@@ -247,6 +247,37 @@ def sauver_point(chemin, pt):
     os.replace(tmp, chemin)  # renommage atomique : evaluer.py ne lit jamais un fichier à moitié écrit
 
 
+def vers(t, dev):
+    """Déplace un tenseur d'une carte à l'autre **en repassant par le processeur**.
+
+    Sur deepeirb, les copies directes entre cartes (P2P par le bus PCIe) arrivent à zéro : un scalaire 3.0 envoyé
+    de cuda:1 vers cuda:0 arrive à 0.0, alors que `can_device_access_peer` répond True et que PyTorch s'en sert.
+    C'est la machine (IOMMU ou ACS), pas le code. Les copies passant par le processeur, elles, sont justes.
+    Ici seuls des tenseurs minuscules traversent la frontière (les z et des pertes scalaires), donc le détour ne
+    coûte rien. La rétropropagation repasse par le même chemin, donc les gradients sont justes aussi."""
+    b = torch.device(dev)
+    if b.type == "cuda" and b.index is None:
+        b = torch.device("cuda", torch.cuda.current_device())
+    if t.device == b:
+        return t
+    return t.cpu().to(b) if t.device.type == "cuda" and b.type == "cuda" else t.to(b)
+
+
+def ecreter(params, maxi=1.0):
+    """Écrêtage du gradient, à la place de `torch.nn.utils.clip_grad_norm_`, qui est **faux** quand les
+    gradients sont répartis sur deux cartes : il empile les normes partielles en les copiant d'une carte à
+    l'autre, donc il ignore tout ce qui est sur la seconde (mesuré : 10,49 au lieu de 7,07, et les nan de la
+    carte 1 invisibles). On somme les carrés en flottants Python, ce qui ne dépend d'aucune copie entre cartes,
+    puis on met les gradients à l'échelle sur place. Rend la norme avant écrêtage."""
+    carre = sum(float(p.grad.detach().float().pow(2).sum()) for p in params if p.grad is not None)
+    norme = carre ** 0.5
+    if norme == norme and norme != float("inf") and norme > maxi:  # ni nan ni inf : l'appelant saute le pas
+        for p in params:
+            if p.grad is not None:
+                p.grad.mul_(maxi / (norme + 1e-6))
+    return norme
+
+
 def infonce(z1, z2, log_inv_temp):
     """InfoNCE symétrique : chaque élément doit retrouver sa paire parmi le lot."""
     # on borne le paramètre avant l'exponentielle, pas après : `exp().clamp(max=100)` a une valeur finie mais

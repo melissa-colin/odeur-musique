@@ -119,19 +119,19 @@ def pertes(b, poids_croise):
     z_tl = mod.encoder("texte", b["mol_txt"])            # texte des molécules
     z_p = mod.encoder("texte", b["parf_txt"])            # fiches de parfums
 
-    codes = modele.codes_encodec(mg, b["mus"]["y32"].to(dev_mg))[:, :args.t_max]
+    codes = modele.codes_encodec(mg, modele.vers(b["mus"]["y32"], dev_mg))[:, :args.t_max]
     L["nce_mus"] = modele.infonce(z_a, z_tm, mod.log_inv_temp)
     L["nce_mol"] = modele.infonce(z_m, z_tl, mod.log_inv_temp)
 
     # 1. chaque modalité se reconstruit elle-même
-    L["rec_mus"] = mod.dec_musique.perte_musicgen(z_a.to(dev_mg), codes)
+    L["rec_mus"] = mod.dec_musique.perte_musicgen(modele.vers(z_a, dev_mg), codes)
     L["rec_txt"] = (mod.dec_texte.perte_texte(z_tm, b["mus_txt"]["fiches"])
                     + mod.dec_texte.perte_texte(z_tl, b["mol_txt"]["fiches"])
                     + mod.dec_texte.perte_texte(z_p, b["parf_txt"]["fiches"])) / 3
     L["rec_mol"] = mod.dec_molecule.perte_smiles(z_m, b["mol"]["smiles"])
 
     # 2. croisé, sur les vraies paires seulement
-    L["croise"] = (mod.dec_musique.perte_musicgen(z_tm.to(dev_mg), codes).to(device)
+    L["croise"] = (modele.vers(mod.dec_musique.perte_musicgen(modele.vers(z_tm, dev_mg), codes), device)
                    + mod.dec_texte.perte_texte(z_a, b["mus_txt"]["fiches"])
                    + mod.dec_molecule.perte_smiles(z_tl, b["mol"]["smiles"])
                    + mod.dec_texte.perte_texte(z_m, b["mol_txt"]["fiches"])) / 4
@@ -147,7 +147,7 @@ def pertes(b, poids_croise):
     L["ae"] = ((z - mod.z_prime(c)) ** 2).sum(-1).mean()
 
     L["total"] = (L["nce_mus"] + L["nce_mol"] + L["fam"] + L["va"] + args.lam * L["ae"]
-                  + args.poids_gen * (L["rec_mus"].to(device) + L["rec_txt"] + L["rec_mol"]))
+                  + args.poids_gen * (modele.vers(L["rec_mus"], device) + L["rec_txt"] + L["rec_mol"]))
     if poids_croise:  # au tout premier pas le poids vaut 0 : on n'ajoute rien, 0 * inf ferait un nan
         L["total"] = L["total"] + args.poids_gen * poids_croise * L["croise"]
     return L
@@ -202,7 +202,7 @@ for ep in range(etat["epoque"], args.epoques + 1):
         # avant l'écrêtage : s'il y a un nan, l'écrêtage abîme tous les gradients et on ne saurait plus d'où
         # il venait. Un passage de plus sur les gradients coûte quelques millisecondes sur 9 s de pas.
         branches = normes_gradient()
-        norme = torch.nn.utils.clip_grad_norm_(params, 1.0)
+        norme = torch.tensor(modele.ecreter(params, 1.0))
         # un seul gradient non fini rendrait la norme non finie, donc le facteur d'écrêtage aussi, et tous les
         # poids deviendraient nan d'un coup : on préfère sauter le pas
         if torch.isfinite(norme):
