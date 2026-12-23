@@ -191,7 +191,8 @@ for ep in range(etat["epoque"], args.epoques + 1):
     debut = etat["pas"] if ep == etat["epoque"] else 0
     sous = torch.utils.data.Subset(lots, range(debut, len(lots)))
     print(f"époque {ep} : {len(lots)} pas, reprise au pas {debut}", flush=True)
-    somme, compte, nb, saute, t0 = {}, {}, 0, 0, time.time()
+    somme, compte, nb, saute, non_fini, t0 = {}, {}, 0, 0, 0, time.time()
+    somme_ep, compte_ep = {}, {}  # cumuls de toute l'époque, pour la ligne de résumé de pertes.csv
     for b in donnees.chargeur(sous, args.processus):
         b = donnees.sur(b, device)
         poids_croise = min(1.0, etat["pas_total"] / max(1, args.echauffement))
@@ -221,6 +222,9 @@ for ep in range(etat["epoque"], args.epoques + 1):
             v = float(v.detach())
             somme[k] = somme.get(k, 0.0) + (v if np.isfinite(v) else 0.0)
             compte[k] = compte.get(k, 0) + int(np.isfinite(v))
+            somme_ep[k] = somme_ep.get(k, 0.0) + (v if np.isfinite(v) else 0.0)
+            compte_ep[k] = compte_ep.get(k, 0) + int(np.isfinite(v))
+        non_fini += int(not np.isfinite(float(L["total"].detach())))
         if nb % args.trace == 0:
             memoire = (max(torch.cuda.max_memory_allocated(i) for i in range(torch.cuda.device_count()))
                        / 2 ** 30 if device != "cpu" else 0)
@@ -228,15 +232,17 @@ for ep in range(etat["epoque"], args.epoques + 1):
                       {"epoque": ep, "pas": etat["pas"], "pas_total": etat["pas_total"],
                        "croise_poids": round(poids_croise, 3), "s_par_pas": round((time.time() - t0) / nb, 2),
                        "pic_memoire_go": round(memoire, 2), "pas_sautes": saute,
-                       "pas_non_finis": nb - compte.get("total", 0), "norme_gradient": round(float(norme), 2)}
+                       "pas_non_finis": non_fini, "norme_gradient": round(float(norme), 2)}
                       | {k: round(v / max(compte[k], 1), 4) for k, v in somme.items()} | branches)
             moy = lambda k: somme.get(k, 0.0) / max(compte.get(k, 0), 1)
             print(f"  époque {ep} pas {etat['pas']} : total {moy('total'):.3f}  "
                   + " ".join(f"{k}={moy(k):.3f}" for k in ["rec_mus", "rec_txt", "rec_mol", "croise",
                                                            "nce_mus", "fam", "va", "ae"])
                   + f"  (|g| {float(norme):.1f}, {(time.time() - t0) / nb:.2f} s/pas, pic {memoire:.2f} Go"
-                  + (f", {saute} pas sautés, {nb - compte.get('total', 0)} non finis" if saute or nb > compte.get("total", 0) else "")
+                  + (f", {saute} pas sautés, {non_fini} non finis" if saute or non_fini else "")
                   + ")", flush=True)
+            somme, compte = {}, {}  # chaque ligne couvre les --trace derniers pas, pas toute l'époque :
+            # une moyenne cumulée sur 15 925 pas devient insensible aux progrès récents et aplatit les courbes
         if time.time() - t_point > args.minutes * 60:
             point("dernier.pt")
             t_point = time.time()
@@ -244,8 +250,9 @@ for ep in range(etat["epoque"], args.epoques + 1):
         if args.pas_max and etat["pas_total"] >= args.pas_max:
             break
     ligne_csv(f"{args.sortie}/pertes.csv",
-              {"epoque": ep, "pas": nb, "heures": round((time.time() - t0) / 3600, 2), "pas_sautes": saute}
-              | {k: round(v / max(compte[k], 1), 4) for k, v in somme.items()})
+              {"epoque": ep, "pas": nb, "heures": round((time.time() - t0) / 3600, 2), "pas_sautes": saute,
+               "pas_non_finis": non_fini}
+              | {k: round(v / max(compte_ep[k], 1), 4) for k, v in somme_ep.items()})
     point("dernier.pt")
     point(f"epoque{ep}.pt", avec_opt=False)
     etat["epoque"], etat["pas"] = ep + 1, 0
