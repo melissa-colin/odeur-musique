@@ -35,6 +35,24 @@ envoyer() {
   rsync -a --delete --exclude '*.pt' --exclude '*.pt.tmp' "$SORTIE/" "$ENVOI/"
   ls -l "$SORTIE" > "$ENVOI/points.txt"
   date > "$ENVOI/derniere_copie.txt"
+  # le dépôt HF est la seule fenêtre sur le calcul depuis l'extérieur : on y pousse le journal et les pertes
+  # sans dépendre de quiconque. Un échec réseau ne doit pas arrêter l'entraînement, d'où le `|| true`.
+  for f in entrainement.log pertes_pas.csv derniere_copie.txt; do
+    [ -f "$ENVOI/$f" ] && /data1/mcolin006/conda/bin/conda run -n odeur \
+      hf upload Melissa0/odeur-musique-suivi "$ENVOI/$f" "resultats/v2/$NOM/$f" --repo-type dataset \
+      > /dev/null 2>&1 || true
+  done
+}
+
+attendre() {
+  # on dort par tranches d'une minute plutôt que d'un bloc de plusieurs heures : sinon la boucle de suivi
+  # continue de dormir longtemps après la mort de l'entraîneur, et personne ne s'en aperçoit
+  fin=$((SECONDS + $1))
+  while [ $SECONDS -lt $fin ] && tourne; do sleep 60; done
+}
+
+tourne() {
+  kill -0 "${ENTRAINEUR:-0}" 2>/dev/null || pgrep -f "entrainer.py --sortie $SORTIE" > /dev/null
 }
 
 evaluer() {
@@ -76,9 +94,9 @@ else
 fi
 
 # suivi : on évalue le dernier point de temps en temps, pour avoir toujours quelque chose de montrable
-while kill -0 "${ENTRAINEUR:-0}" 2>/dev/null || pgrep -f "entrainer.py --sortie $SORTIE" > /dev/null; do
+while tourne; do
   envoyer
-  sleep $((HEURES * 3600))
+  attendre $((HEURES * 3600))
   evaluer
 done
 evaluer
