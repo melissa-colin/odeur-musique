@@ -83,6 +83,12 @@ print(f"{sum(p_.numel() for p_ in params) / 1e6:.1f} M paramètres entraînés s
 etat = {"epoque": 1, "pas": 0, "pas_total": 0}
 if os.path.exists(f"{args.sortie}/dernier.pt"):
     pt = torch.load(f"{args.sortie}/dernier.pt", map_location="cpu", weights_only=False)
+    # un point abîmé par un nan repartirait en nan dès le premier pas, sans rien dire : on refuse de le charger
+    casses = [n for n, t in pt["etat"].items() if not torch.isfinite(t).all()]
+    if casses:
+        print(f"dernier.pt contient {len(casses)} tenseurs non finis sur {len(pt['etat'])} : on s'arrête plutôt "
+              f"que de reprendre dessus. Renommez le dossier de sortie pour repartir de zéro.", flush=True)
+        exit(1)
     mod.charger_etat(pt["etat"])
     # si le code a changé entre deux lancements, les groupes de l'optimiseur peuvent ne plus correspondre :
     # on préfère repartir avec un optimiseur neuf plutôt que de perdre des jours d'entraînement
