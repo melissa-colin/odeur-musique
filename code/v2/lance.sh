@@ -4,6 +4,7 @@
 #   ./lance.sh                 # entraîne (ou reprend) le modèle « base » et le suit
 #   ./lance.sh base 4          # idem, en évaluant le dernier point toutes les 4 heures
 #   ./lance.sh base 0          # une seule évaluation du dernier point, sans entraîner
+#   ./lance.sh base 4 6        # prolonge jusqu'à 6 époques en reprenant là où on en était
 #
 # Relancer le script reprend l'entraînement là où il s'était arrêté (entrainer.py lit dernier.pt).
 #
@@ -16,6 +17,8 @@
 cd "$(dirname "$0")" || exit 1
 NOM=${1:-base}
 HEURES=${2:-4}
+EPOQUES=${3:-3}   # entrainer.py reprend au dernier point : relancer avec un nombre plus grand prolonge
+                  # l'entraînement sans rien recalculer
 
 RACINE=/data1/mcolin006/odeur-musique
 export ODEUR_RACINE=$RACINE
@@ -81,7 +84,7 @@ else
     for essai in $(seq 1 50); do
       $PY entrainer.py --sortie "$SORTIE" --gpu_musicgen 1 \
           --n_mus 24 --n_mol 8 --n_parf 16 --n_mush 8 \
-          --epoques 3 --minutes 20 --trace 50 \
+          --epoques "$EPOQUES" --minutes 20 --trace 50 \
           >> "$SORTIE/entrainement.log" 2>&1
       code=$?
       # 0 = fini ; 3 = point de sauvegarde abîmé, relancer n'y changerait rien et masquerait l'arrêt
