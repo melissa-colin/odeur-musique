@@ -48,10 +48,17 @@ envoyer() {
 }
 
 attendre() {
-  # on dort par tranches d'une minute plutôt que d'un bloc de plusieurs heures : sinon la boucle de suivi
-  # continue de dormir longtemps après la mort de l'entraîneur, et personne ne s'en aperçoit
+  # on dort par tranches d'une minute plutôt que d'un bloc de plusieurs heures, pour deux raisons : voir vite
+  # la mort de l'entraîneur, et envoyer le suivi toutes les 30 tranches. Sans ce second envoi, le dépôt HF
+  # resterait figé entre deux évaluations, soit des heures, et le premier envoi tombe avant que l'entraîneur
+  # ait écrit quoi que ce soit.
   fin=$((SECONDS + $1))
-  while [ $SECONDS -lt $fin ] && tourne; do sleep 60; done
+  n=0
+  while [ $SECONDS -lt $fin ] && tourne; do
+    sleep 60
+    n=$((n + 1))
+    [ $((n % 30)) -eq 0 ] && envoyer
+  done
 }
 
 tourne() {
